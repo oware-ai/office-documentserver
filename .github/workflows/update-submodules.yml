@@ -1,4 +1,11 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-FileCopyrightText: Euro-Office contributors
+
 name: Update submodules to latest main branch
+
+# Opens (or rebases onto main and updates) the submodule bump PR every night.
+# CI on that PR is the nightly build: it publishes :nightly and :latest-dev
+# once e2e passes (see the plan job in ci.yml). Keep the branch name in sync.
 
 on:
   workflow_dispatch:
@@ -8,7 +15,8 @@ on:
 
 jobs:
   update-submodules:
-    runs-on: self-hosted
+    if: ${{ github.repository == 'Euro-Office/DocumentServer' }}
+    runs-on: ${{ github.event.repository.private && 'self-hosted' || 'ubuntu-latest' }}
     permissions:
       contents: write
       pull-requests: write
@@ -75,7 +83,7 @@ jobs:
           done
 
       - name: Open PR if submodule pointers changed
-        uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8.1.1
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
         with:
           token: ${{ secrets.EURO_OFFICE_MIRROR_TOKEN }}
           branch: chore/nightly-submodule-bump

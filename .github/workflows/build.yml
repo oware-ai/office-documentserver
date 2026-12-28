@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-FileCopyrightText: Euro-Office contributors
+
 name: Build
 
 # Builds the Docker images and packages per arch × brand. Called by ci.yml
@@ -13,6 +16,11 @@ on:
         description: 'Build every arch, brand and target; otherwise only the amd64 euro-office standalone image'
         required: true
         type: boolean
+      nightly:
+        description: 'Push the images as nightly-<arch> and latest-dev-<arch> (submodule bump PR only)'
+        required: false
+        default: false
+        type: boolean
     outputs:
       is_stable:
         value: ${{ jobs.build.outputs.is_stable }}
@@ -22,9 +30,11 @@ on:
         value: ${{ jobs.build.outputs.product_version }}
       build_number:
         value: ${{ jobs.build.outputs.build_number }}
+      e2e_image:
+        value: ${{ jobs.build.outputs.e2e_image }}
     secrets:
       EURO_OFFICE_MIRROR_TOKEN:
-        required: true
+        required: false
       NEXTCLOUD_USER:
         required: false
       NEXTCLOUD_PASS:
@@ -36,7 +46,8 @@ on:
 
 env:
   REGISTRY: ghcr.io/euro-office
-  CACHE_IMAGE_NAME: documentserver-build-cache
+  # Copies of this repo keep their build cache and e2e images in their own package.
+  CACHE_IMAGE_NAME: documentserver-build-cache${{ github.repository != 'Euro-Office/DocumentServer' && format('-{0}', github.repository_id) || '' }}
   BUILD_NUMBER: dev.1
   BUILD_ROOT: /package
   NEXTCLOUD_RELEASES_IMAGE: ghcr.io/nextcloud-releases/office-documentserver
@@ -48,11 +59,13 @@ jobs:
     outputs:
       matrix: ${{ steps.scope.outputs.matrix }}
       targets: ${{ steps.scope.outputs.targets }}
+      core_packages: ${{ steps.scope.outputs.core_packages }}
     steps:
       - name: Choose matrix and targets
         id: scope
         env:
           FULL: ${{ inputs.full }}
+          PRIVATE: ${{ github.event.repository.private }}
           BRANDS: |
             [
               {
@@ -79,7 +92,8 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$FULL" == "true" ]]; then
-            arch='["amd64","arm64"]'
+            # Private repos can't use GitHub's arm64 runners.
+            if [[ "$PRIVATE" == "true" ]]; then arch='["amd64"]'; else arch='["amd64","arm64"]'; fi
             brands="$BRANDS"
             targets=packages,standalone,develop,cluster-utils,cluster-example,cluster-docs
           else
@@ -90,6 +104,7 @@ jobs:
           fi
           echo "matrix=$(jq -nc --argjson arch "$arch" --argjson brand "$brands" '{arch: $arch, brand: $brand}')" >> "$GITHUB_OUTPUT"
           echo "targets=$targets" >> "$GITHUB_OUTPUT"
+          echo "core_packages=$(jq -r 'map("linux-\(.)/server") + ["wasm/engine"] | join(" ")' <<<"$arch")" >> "$GITHUB_OUTPUT"
 
   # ─────────────────────────────────────────────────────────────
   # BUILD
@@ -100,15 +115,43 @@ jobs:
   # graph and never rebuilds a layer twice.
   #
   # Pushing per target:
-  #   docker   → pushed on default branch (:nightly) and git tags (:latest)
-  #   develop  → pushed on default branch only (:latest-dev)
+  #   docker   → pushed for the submodule bump PR (:nightly) and git tags (:latest)
+  #   develop  → pushed for the submodule bump PR only (:latest-dev)
   #   packages → never pushed; exported to local filesystem for release upload
   #              (euro-office → GitHub Release, nextcloud-office → artifact for
   #              the publish-nextcloud-* jobs)
   # ─────────────────────────────────────────────────────────────
+  # The committed MODIFICATIONS.txt of this repository (.) and each submodule
+  # is only a note; every build ships the full records of the pinned commits.
+  licence-records:
+    runs-on: ${{ github.event.repository.private && 'self-hosted' || github.event.pull_request.head.repo.fork && 'ubuntu-26.04' || fromJSON(vars.RUNNER_LOW || '"ubuntu-latest"') }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: Euro-Office/.github/actions/licence@main # zizmor: ignore[unpinned-uses] organization action, pins the tooling itself
+        # Off tags a failed record ships the committed note instead of stopping the build
+        continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        with:
+          mode: record
+          submodules: . core sdkjs web-apps server sdkjs-forms document-server-package
+
+  # Without a package of the pinned core yet, wait for core's CI instead of building core
+  wait-for-core:
+    needs: scope
+    uses: $/.github/workflows/wait-for-core.yml
+    permissions:
+      contents: read
+    with:
+      packages: ${{ needs.scope.outputs.core_packages }}
+      nightly: ${{ inputs.nightly }}
+
   build:
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || github.event.repository.private && 'self-hosted' || github.event.pull_request.head.repo.fork && 'ubuntu-26.04' || fromJSON(vars.RUNNER_LARGE || '"ubuntu-26.04"') }}
-    needs: scope
+    needs: [scope, wait-for-core, licence-records]
     outputs:
       # Identical in every matrix leg (depends on the ref only), so it does
       # not matter which leg writes it last.
@@ -116,6 +159,7 @@ jobs:
       ref_name: ${{ steps.meta.outputs.ref_name }}
       product_version: ${{ steps.meta.outputs.product_version }}
       build_number: ${{ steps.meta.outputs.build_number }}
+      e2e_image: ${{ steps.meta.outputs.e2e_image }}
     permissions:
       contents: read
       packages: write
@@ -129,9 +173,10 @@ jobs:
         with:
           path: .
           submodules: recursive
-          token: ${{ secrets.EURO_OFFICE_MIRROR_TOKEN }}
-          # Keep the mirror token out of .git/config; later steps do not
-          # need it.
+          # The submodules are public; the mirror token is only needed in
+          # private copies of this repo. Fork PRs get no secrets.
+          token: ${{ secrets.EURO_OFFICE_MIRROR_TOKEN || github.token }}
+          # Keep the token out of .git/config; later steps do not need it.
           persist-credentials: false
 
       - name: Checkout nextcloud-office-brand repo
@@ -139,8 +184,14 @@ jobs:
         with:
           repository: Euro-Office/nextcloud-office-brand
           path: build/brands/nextcloud-office-brand
-          token: ${{ secrets.EURO_OFFICE_MIRROR_TOKEN }}
+          token: ${{ secrets.EURO_OFFICE_MIRROR_TOKEN || github.token }}
           persist-credentials: false
+
+      - name: Put in the licence records of this build
+        continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: licence-records
 
       - name: Align submodules to requested branches
         shell: bash
@@ -167,17 +218,15 @@ jobs:
           [ -n "$WEBAPPS_BRANCH" ] && checkout_submodule web-apps  "$WEBAPPS_BRANCH"
           [ -n "$SERVER_BRANCH" ]  && checkout_submodule server    "$SERVER_BRANCH"
 
-          checkout_submodule dictionaries       "main"
-          checkout_submodule document-templates "main"
-
           echo "--- Submodule state after alignment ---"
           git submodule status
 
       - name: Set up Docker Buildx
+        id: buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -206,8 +255,17 @@ jobs:
             echo "no_cache=false" >> $GITHUB_OUTPUT
           fi
 
-          IS_DEFAULT=${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+          IS_NIGHTLY=${{ inputs.nightly }}
           IS_TAG=${{ startsWith(github.ref, 'refs/tags/') }}
+
+          # Fork PRs get a read-only GITHUB_TOKEN: they read the registry
+          # build cache but cannot write it or push the e2e image, so they
+          # only build. ci.yml skips e2e and upgrade for them.
+          IS_FORK=${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          echo "is_fork=${IS_FORK}" >> $GITHUB_OUTPUT
+          if [[ "$IS_FORK" == "true" ]]; then
+            echo "::notice::Fork PR: build only, without cache export, image push or e2e."
+          fi
 
           # Registry build cache: every ref reuses its own previous run and
           # falls back to main. Tags need no per-commit key (7b0fb05): release
@@ -216,10 +274,11 @@ jobs:
           echo "cache_ref=${REF_NAME}" >> $GITHUB_OUTPUT
           echo "cache_fallback=main"   >> $GITHUB_OUTPUT
 
-          # docker target: push on default branch and git tags. Tags push
-          # <tag>-<arch>; publish-euro-office-images only moves :latest for
-          # stable tags.
-          if [[ "$IS_DEFAULT" == "true" ]]; then
+          # docker target: push for the submodule bump PR and git tags. Tags
+          # push <tag>-<arch>; publish-euro-office-images only moves :latest
+          # for stable tags, publish-nightly-images moves :nightly once e2e
+          # passed.
+          if [[ "$IS_NIGHTLY" == "true" ]]; then
             echo "images_tag=nightly-${ARCH}"  >> $GITHUB_OUTPUT
             echo "images_push=true"                       >> $GITHUB_OUTPUT
           elif [[ "$IS_TAG" == "true" ]]; then
@@ -230,8 +289,8 @@ jobs:
             echo "images_push=false"                         >> $GITHUB_OUTPUT
           fi
 
-          # develop target: push on default branch only
-          if [[ "$IS_DEFAULT" == "true" ]]; then
+          # develop target: push for the submodule bump PR only
+          if [[ "$IS_NIGHTLY" == "true" ]]; then
             echo "develop_push=true"  >> $GITHUB_OUTPUT
           else
             echo "develop_push=false" >> $GITHUB_OUTPUT
@@ -246,23 +305,26 @@ jobs:
             echo "develop_push=false" >> $GITHUB_OUTPUT
           fi
 
-          # e2e image: pull_request builds don't push the release tags, so push
-          # the amd64 euro-office standalone image under a throwaway pr-<n> tag
-          # that the e2e job pulls. Layer dedup keeps the transfer small, and a
-          # cleanup workflow deletes the tag when the PR closes. Other
-          # arches/brands stay cacheonly. A manual dispatch on a branch (e.g. a
-          # release/v* test build) exports the same image under <branch>.
-          if [[ ( "${{ github.event_name }}" == "pull_request" || "${{ github.event_name }}" == "workflow_dispatch" ) \
+          # e2e image: builds that don't push the release tags push the amd64
+          # euro-office standalone image under a throwaway tag that the e2e
+          # job pulls: pr-<n> for pull requests (a cleanup workflow deletes it
+          # when the PR closes), <branch> for main and manual dispatches.
+          # Layer dedup keeps the transfer small. Other arches/brands stay
+          # cacheonly. The nightly build tests its pushed nightly-amd64.
+          if [[ "$IS_TAG" != "true" && "$IS_NIGHTLY" != "true" \
+                && "$IS_FORK" != "true" \
                 && "$BRAND" == "euro-office" \
                 && "$ARCH" == "amd64" ]]; then
             echo "export_image=true" >> $GITHUB_OUTPUT
           else
             echo "export_image=false" >> $GITHUB_OUTPUT
           fi
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            echo "e2e_image=${{ env.REGISTRY }}/${{ env.CACHE_IMAGE_NAME }}:pr-${{ github.event.pull_request.number }}" >> $GITHUB_OUTPUT
+          if [[ "$IS_NIGHTLY" == "true" ]]; then
+            echo "e2e_image=${{ env.REGISTRY }}/documentserver:nightly-amd64" >> $GITHUB_OUTPUT
+          elif [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            echo "e2e_image=${{ env.REGISTRY }}/${CACHE_IMAGE_NAME}:pr-${{ github.event.pull_request.number }}" >> $GITHUB_OUTPUT
           else
-            echo "e2e_image=${{ env.REGISTRY }}/${{ env.CACHE_IMAGE_NAME }}:${REF_NAME}" >> $GITHUB_OUTPUT
+            echo "e2e_image=${{ env.REGISTRY }}/${CACHE_IMAGE_NAME}:${REF_NAME}" >> $GITHUB_OUTPUT
           fi
 
           # Stable release tags are vX.Y.Z (e.g. v9.3.4) and its patch builds
@@ -284,6 +346,11 @@ jobs:
             echo "nc_publish=true"  >> "$GITHUB_OUTPUT"
           else
             echo "nc_publish=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          # Only the canonical repo publishes release images.
+          if [[ "$GITHUB_REPOSITORY" != "Euro-Office/DocumentServer" ]]; then
+            printf '%s\n' images_push=false develop_push=false nc_publish=false >> "$GITHUB_OUTPUT"
           fi
 
           # Parse PRODUCT_VERSION / BUILD_NUMBER from the git tag.
@@ -322,6 +389,69 @@ jobs:
             fi
           fi
 
+      # The prebuilt core and its WebAssembly modules when the build cache
+      # has them (releases, main and nightly only take packages built on core's main
+      # and stable branches); empty to build them in the bake. A no-cache
+      # build always builds core.
+      - name: Fetch prebuilt core
+        id: core
+        env:
+          EO_CORE_CACHE: ${{ steps.meta.outputs.no_cache == 'true' && 'off' || 'auto' }}
+        run: |
+          channels="${{ (startsWith(github.ref, 'refs/tags/') || inputs.nightly || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) && '--channels main' || '' }}"
+          dir=$(./build/fetch-core.sh $channels)
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+          wasm=$(./build/fetch-core-wasm.sh $channels)
+          echo "wasm=$wasm" >> "$GITHUB_OUTPUT"
+
+      # Without a package the bake builds core. The hosted runners start with
+      # an empty BuildKit cache, so ccache keeps the objects. Not for releases.
+      - name: Restore ccache
+        if: steps.core.outputs.dir == '' && !startsWith(github.ref, 'refs/tags/') && steps.meta.outputs.no_cache != 'true'
+        id: ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 # zizmor: ignore[cache-poisoning]
+        with:
+          path: ccache
+          # A new key per run: an exact hit would save nothing
+          key: ccache-core-${{ matrix.brand.name }}-${{ matrix.arch }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-core-${{ matrix.brand.name }}-${{ matrix.arch }}-
+            ccache-core-
+
+      - name: Inject ccache into BuildKit
+        if: steps.core.outputs.dir == '' && !startsWith(github.ref, 'refs/tags/') && steps.meta.outputs.no_cache != 'true'
+        uses: reproducible-containers/buildkit-cache-dance@5422eac04292c961a382e0f584ea0f03ad9da723 # v3.4.0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          cache-map: |
+            {
+              "ccache": { "target": "/ccache", "id": "core-ccache" }
+            }
+          skip-extraction: ${{ steps.ccache.outputs.cache-hit }}
+
+      # The same for core-wasm when there is no wasm package
+      - name: Restore wasm ccache
+        if: steps.core.outputs.wasm == '' && !startsWith(github.ref, 'refs/tags/') && steps.meta.outputs.no_cache != 'true'
+        id: wasm-ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 # zizmor: ignore[cache-poisoning]
+        with:
+          path: wasm-ccache
+          key: ccache-wasm-${{ matrix.brand.name }}-${{ matrix.arch }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-wasm-${{ matrix.brand.name }}-${{ matrix.arch }}-
+            ccache-wasm-
+
+      - name: Inject wasm ccache into BuildKit
+        if: steps.core.outputs.wasm == '' && !startsWith(github.ref, 'refs/tags/') && steps.meta.outputs.no_cache != 'true'
+        uses: reproducible-containers/buildkit-cache-dance@5422eac04292c961a382e0f584ea0f03ad9da723 # v3.4.0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          cache-map: |
+            {
+              "wasm-ccache": { "target": "/ccache", "id": "wasm-ccache" }
+            }
+          skip-extraction: ${{ steps.wasm-ccache.outputs.cache-hit }}
+
       - name: Build all targets (packages → docker → develop)
         uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
         with:
@@ -344,10 +474,13 @@ jobs:
           # Pin every target's build context to the repo root (".." from
           # source ./build). Without this override bake resolves the context
           # to ../../../build and every leg fails with "lstat ../../../build:
-          # no such file or directory". (Note: comments must stay outside the
-          # set: block below, which is parsed line by line.)
+          # no such file or directory". The last line clears every cache-to
+          # for fork PRs; bake applies --set in order, so it must stay last.
+          # (Note: comments must stay outside the set: block below, which is
+          # parsed line by line.)
           set: |
             *.context=..
+            core.args.CORE_CCACHE=1
             core.cache-from=type=registry,ref=${{ env.REGISTRY }}/${{ env.CACHE_IMAGE_NAME }}:${{ steps.meta.outputs.cache_ref }}-${{ matrix.brand.cache_prefix }}core-buildcache-${{ matrix.arch }}
             core.cache-from+=type=registry,ref=${{ env.REGISTRY }}/${{ env.CACHE_IMAGE_NAME }}:${{ steps.meta.outputs.cache_fallback }}-${{ matrix.brand.cache_prefix }}core-buildcache-${{ matrix.arch }}
             core.cache-to=type=registry,ref=${{ env.REGISTRY }}/${{ env.CACHE_IMAGE_NAME }}:${{ steps.meta.outputs.cache_ref }}-${{ matrix.brand.cache_prefix }}core-buildcache-${{ matrix.arch }},mode=max
@@ -405,6 +538,7 @@ jobs:
             develop.cache-to=type=registry,ref=${{ env.REGISTRY }}/${{ env.CACHE_IMAGE_NAME }}:${{ steps.meta.outputs.cache_ref }}-${{ matrix.brand.cache_prefix }}develop-buildcache-${{ matrix.arch }},mode=max
             develop.tags=${{ steps.meta.outputs.develop_push == 'true' && format('{0}/{1}:latest-dev-{2}', env.REGISTRY, matrix.brand.image_name, matrix.arch) || '' }}
             develop.output=${{ steps.meta.outputs.develop_push == 'true' && 'type=registry' || 'type=cacheonly' }}
+            ${{ steps.meta.outputs.is_fork == 'true' && '*.cache-to=' || '' }}
         env:
           REGISTRY: ${{ env.REGISTRY }}
           TAG: ${{ steps.meta.outputs.images_tag }}
@@ -413,10 +547,9 @@ jobs:
           BUILD_COMMITS: ${{ steps.meta.outputs.build_commits }}
           OS_UPDATE_STAMP: ${{ steps.meta.outputs.os_update_stamp }}
           BUILD_ROOT: ${{ env.BUILD_ROOT }}
+          CORE_PREBUILT: ${{ steps.core.outputs.dir }}
+          CORE_WASM_PREBUILT: ${{ steps.core.outputs.wasm }}
           NUGET_CACHE: local
-          # Prebuilt third-party libs (V8, ICU, Boost, ...) for the core build
-          NEXTCLOUD_USER: ${{ secrets.NEXTCLOUD_USER }}
-          NEXTCLOUD_PASS: ${{ secrets.NEXTCLOUD_PASS }}
 
       # Pushed with skopeo and a private authfile rather than docker login:
       # the docker credential store holds one login per host, and ghcr.io is
@@ -459,10 +592,25 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      # Lets a release/v* PR or a manual dispatch be tried out before tagging;
-      # on tags publish-euro-office-release attaches them to the release.
+      # Symbols of the stripped core binaries in the .deb (function names
+      # only, core is built without -g), for perf or heaptrack on the
+      # nightly and release images. The binaries match by build id. On tags
+      # publish-euro-office-release also attaches them to the release.
+      - name: Upload debug symbols as artifact
+        if: matrix.brand.name == 'euro-office' && (inputs.nightly || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/'))
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dbgsym-${{ matrix.arch }}
+          path: build/deploy/packages/*.ddeb
+          if-no-files-found: warn
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/') && 90 || 14 }}
+
+      # Lets a release/v* PR or a manual dispatch be tried out before tagging,
+      # and Euro-Office/smoke's daily run test the nightly's packages (kept two
+      # days, as the nightly start time varies); on tags
+      # publish-euro-office-release attaches them to the release.
       - name: Upload packages as artifact (euro-office)
-        if: matrix.brand.name == 'euro-office' && (github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release/') || startsWith(github.ref, 'refs/tags/'))
+        if: matrix.brand.name == 'euro-office' && (inputs.nightly || github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release/') || startsWith(github.ref, 'refs/tags/'))
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packages-${{ matrix.arch }}
@@ -470,4 +618,4 @@ jobs:
             build/deploy/packages/*.deb
             build/deploy/packages/*.rpm
           if-no-files-found: error
-          retention-days: 7
+          retention-days: ${{ inputs.nightly && 2 || 7 }}

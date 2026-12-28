@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-FileCopyrightText: Euro-Office contributors
+
 # ==============================================================================
 # MODULE DOCKERFILE
 # This file is not meant to be built standalone. It is consumed by the 
@@ -41,8 +44,6 @@ FROM alpine AS bundle
 
     COPY --from=core ${BUILD_ROOT}/bin/ /build/documentserver/server/FileConverter/bin/
     COPY --from=core ${BUILD_ROOT}/tools/ /build/documentserver/server/tools/
-    COPY --from=core ${BUILD_ROOT}/*.so* /build/documentserver/server/FileConverter/lib/
-    COPY --from=core ${BUILD_ROOT}/tools/*.so* /build/documentserver/server/tools/
 
     COPY --from=server ${BUILD_ROOT}/docservice    /build/documentserver/server/DocService/docservice
     COPY --from=server ${BUILD_ROOT}/fileconverter /build/documentserver/server/FileConverter/converter
@@ -88,5 +89,7 @@ FROM alpine AS bundle
     
     COPY server/schema/.       /build/documentserver/server/schema/
     COPY server/license/.      /build/documentserver/server/license/
+    # npm packages bundled into the server binaries (server npm-licences.js)
+    COPY --from=server ${BUILD_ROOT}/licenses /build/documentserver/server/license/server/
     COPY server/LICENSE.txt    /build/documentserver/server/
     COPY server/3rd-Party.txt  /build/documentserver/server/

@@ -1,17 +1,30 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-FileCopyrightText: Euro-Office contributors
+
 name: E2E
 
-# Runs the Playwright tests against the image of the calling run: pr-<n> for
-# pull requests, the tag image for tags, :nightly otherwise.
+# Runs the Playwright tests against the image the calling run built: the
+# `image` input (ci.yml), or the tag image (release.yml).
 
 permissions: {}
 
 on:
   workflow_call:
+    inputs:
+      image:
+        description: 'Image to test; defaults to the tag image'
+        required: false
+        default: ''
+        type: string
+      grep:
+        description: 'Playwright --grep pattern, e.g. @smoke; empty runs the whole suite'
+        required: false
+        default: ''
+        type: string
 
 env:
   REGISTRY: ghcr.io/euro-office
   IMAGE_NAME: documentserver
-  CACHE_IMAGE_NAME: documentserver-build-cache
 
 jobs:
   e2e:
@@ -28,17 +41,13 @@ jobs:
 
       - name: Determine image
         id: image
+        env:
+          IMAGE: ${{ inputs.image }}
         run: |
-          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
-            echo "ref=${{ env.REGISTRY }}/${{ env.CACHE_IMAGE_NAME }}:pr-${{ github.event.pull_request.number }}" >> $GITHUB_OUTPUT
-          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            echo "ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:$(echo "$GITHUB_REF_NAME" | tr '/+' '--')" >> $GITHUB_OUTPUT
-          else
-            echo "ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:nightly" >> $GITHUB_OUTPUT
-          fi
+          echo "ref=${IMAGE:-${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:$(echo "$GITHUB_REF_NAME" | tr '/+' '--')}" >> $GITHUB_OUTPUT
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -49,9 +58,33 @@ jobs:
           IMAGE: ${{ steps.image.outputs.ref }}
         run: docker pull "$IMAGE"
 
+      # The component repositories test their builds as an overlay on the
+      # nightly, with e2e/overlay.sh. Overlay the image's own sdkjs the same way
+      # and test that image, so a change of the image that breaks the overlay
+      # fails here, before the nightly is published.
+      - name: Overlay the image's own sdkjs
+        id: overlay
+        env:
+          IMAGE: ${{ steps.image.outputs.ref }}
+          OVERLAY_IMAGE: euro-office/documentserver:e2e-overlay-${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          sdkjs=$(docker run --rm --entrypoint sh "$IMAGE" -c \
+            "find /var/www -mindepth 3 -maxdepth 3 -type d -path '/var/www/*/documentserver/sdkjs'")
+          cid=$(docker create "$IMAGE")
+          # Through tar: it keeps the read-only modes of the image, so the
+          # overlay matches the published image, and unlike a plain docker cp
+          # it can fill read-only folders as a user other than root.
+          docker cp "$cid:$sdkjs" - | tar -x -C "$RUNNER_TEMP"
+          docker rm "$cid" > /dev/null
+          sh e2e/overlay.sh "$IMAGE" "$OVERLAY_IMAGE" "$RUNNER_TEMP/sdkjs" --tree . sdkjs
+          # Self-hosted runners must be able to clean the folder up.
+          chmod -R u+w "$RUNNER_TEMP/sdkjs"
+          echo "ref=$OVERLAY_IMAGE" >> "$GITHUB_OUTPUT"
+
       # Only runs the e2e tests, publishes nothing that a poisoned npm cache could reach.
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0 # zizmor: ignore[cache-poisoning]
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0 # zizmor: ignore[cache-poisoning]
         with:
           node-version: '26'
           cache: 'npm'
@@ -68,8 +101,9 @@ jobs:
       - name: Run E2E tests
         working-directory: e2e
         env:
-          E2E_IMAGE: ${{ steps.image.outputs.ref }}
-        run: npm test
+          E2E_IMAGE: ${{ steps.overlay.outputs.ref }}
+          E2E_GREP: ${{ inputs.grep }}
+        run: npm test -- ${E2E_GREP:+--grep "$E2E_GREP"}
 
       - name: Upload Playwright report
         if: always()
@@ -89,3 +123,10 @@ jobs:
           path: e2e/server-logs/
           if-no-files-found: ignore
           retention-days: 14
+
+      # Self-hosted runners keep their images; one overlay per run adds up.
+      - name: Remove the overlay image
+        if: always()
+        env:
+          OVERLAY_IMAGE: euro-office/documentserver:e2e-overlay-${{ github.run_id }}
+        run: docker image rm -f "$OVERLAY_IMAGE" || true

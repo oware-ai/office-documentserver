@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-FileCopyrightText: Euro-Office contributors
+
 # ==============================================================================
 # MODULE DOCKERFILE
 # This file is not meant to be built standalone. It is consumed by the 
@@ -17,7 +20,7 @@ FROM finalubuntu AS develop
     # lags behind the index gives for a while: try again on a fresh index
     RUN for attempt in 1 2 3 4 5; do \
             apt-get update && \
-            curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && \
+            curl -fsSL https://deb.nodesource.com/setup_26.x | bash - && \
             apt-get install -yq --no-install-recommends nodejs openjdk-21-jdk wget zip brotli && \
             npm install -g @yao-pkg/pkg grunt-cli && \
             break; \

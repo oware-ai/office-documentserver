@@ -13,6 +13,10 @@ than saved out of the editor on purpose. They are the oracle the open-* specs
 compare the editor against, so a fault in our own writer must not be able to
 bake itself into them.
 
+Not `e2e/perf/gen-workbooks.ts`, which also writes xlsx from raw XML: that one
+builds large workbooks to time the open path. The only overlap is the zip
+container.
+
 Run after changing any of the XML here, then re-run the open-* specs:
 
     python3 -I e2e/frontend/fixtures/make-fixtures.py
