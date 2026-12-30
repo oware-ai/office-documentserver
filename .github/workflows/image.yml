@@ -1,0 +1,122 @@
+# SPDX-FileCopyrightText: 2026 Euro-Office contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Own image
+
+# For forks: builds the standalone image from the pinned submodules and puts it
+# into the container registry of the owner of the fork, as a private package.
+# Push the commit to build to the branch "image" to start it.
+
+on:
+  push:
+    branches: [image]
+
+permissions: {}
+
+concurrency:
+  group: own-image
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: documentserver
+
+jobs:
+  private-package:
+    if: github.repository != 'Euro-Office/DocumentServer'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    outputs:
+      image: ${{ steps.check.outputs.image }}
+    steps:
+      # A package gets its visibility with the first push. An empty image shows it before there is anything to see.
+      - name: Refuse a public package
+        id: check
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          path="${GITHUB_REPOSITORY_OWNER,,}/$IMAGE_NAME"
+          image="ghcr.io/$path"
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          mkdir empty && echo "This package is private" > empty/README
+          printf 'FROM scratch\nCOPY README /\n' > empty/Dockerfile
+          docker build -t "$image:visibility-check" empty
+          docker push "$image:visibility-check"
+          anonymous=$(curl -s "https://ghcr.io/token?scope=repository:$path:pull&service=ghcr.io" | jq -r '.token // empty')
+          status=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $anonymous" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
+            "https://ghcr.io/v2/$path/manifests/visibility-check")
+          case "$status" in
+            401|403|404) echo "Not readable without an account ($status)" ;;
+            *) echo "::error::The package can be read without an account, or this could not be checked ($status). Make it private first."; exit 1 ;;
+          esac
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: private-package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 350
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Make room for the build
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      # One heavy stage after the other: together they need more memory than the runner has
+      - name: Build and push
+        working-directory: build
+        env:
+          IMAGE: ${{ needs.private-package.outputs.image }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          PRODUCT_VERSION=$(tr -d '[:space:]' < ../VERSION)
+          # shellcheck disable=SC2016 # git expands $name
+          BUILD_COMMITS="DocumentServer=$(git rev-parse HEAD) $(git submodule foreach --quiet 'echo $name=$(git rev-parse HEAD)' | tr '\n' ' ')"
+          export PRODUCT_VERSION BUILD_COMMITS
+          options=(--progress plain --set '*.cache-from=' --set '*.cache-to=' --set "*.args.TARGETARCH=$ARCH")
+          for target in core core-wasm; do
+            docker buildx bake "${options[@]}" --set '*.output=type=cacheonly' "$target"
+          done
+          docker buildx bake "${options[@]}" --set "standalone.tags=$IMAGE:$GITHUB_SHA-$ARCH" \
+            --set 'standalone.output=type=registry' --provenance=false standalone
+
+  publish:
+    needs: [private-package, build]
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - name: One tag for both architectures
+        env:
+          TOKEN: ${{ github.token }}
+          IMAGE: ${{ needs.private-package.outputs.image }}
+        run: |
+          set -euo pipefail
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker buildx imagetools create -t "$IMAGE:$GITHUB_SHA" -t "$IMAGE:latest" "$IMAGE:$GITHUB_SHA-amd64" "$IMAGE:$GITHUB_SHA-arm64"
